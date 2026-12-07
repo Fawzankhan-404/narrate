@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -55,3 +57,224 @@ def test_kokoro_pronounces_ipa(monkeypatch, tmp_path):
     us = synth.synth((("Americans say", None), ("təˈmeɪ.toʊ", "ipa")), voice, 1.0, set())
     uk = synth.synth((("Americans say", None), ("tʰə̥ˈmɑːtʰəʊ", "ipa")), voice, 1.0, set())
     assert "təˈmeɪtoʊ" in spoken[0] and "ˈmɑː" in spoken[1] and len(us) != len(uk)
+
+
+def _fake_espeak_dir(base: Path, target_len: int) -> Path:
+    suffix = "espeak-ng-data"
+    pad = target_len - len(str(base)) - 2 - len(suffix)
+    assert pad > 0, f"base path too deep for target length {target_len}: {base}"
+    dest = base / ("a" * pad) / suffix
+    (dest / "voices").mkdir(parents=True)
+    (dest / "phontab").write_bytes(b"phontab-v1")
+    (dest / "voices" / "en").write_text("name english\n")
+    assert len(str(dest).encode("utf-8")) == target_len
+    return dest
+
+
+def test_short_espeak_data_path_used_directly(monkeypatch, tmp_path):
+    import espeakng_loader
+
+    from narrate import phonetics
+
+    src = _fake_espeak_dir(tmp_path, phonetics.ESPEAK_DATA_LIMIT - 1)
+    tools = tmp_path / "t"
+    monkeypatch.setenv("NARRATE_TOOLS", str(tools))
+    monkeypatch.setattr(espeakng_loader, "get_data_path", lambda: str(src))
+
+    assert phonetics.ensure_espeak_data() == str(src)
+    assert not (tools / "espeak-ng-data").exists()
+
+
+@pytest.mark.parametrize("length", [159, 180])
+def test_long_espeak_data_copied_once(monkeypatch, tmp_path, length):
+    import shutil
+
+    import espeakng_loader
+
+    from narrate import phonetics
+
+    src = _fake_espeak_dir(tmp_path, length)
+    tools = tmp_path / "t"
+    monkeypatch.setenv("NARRATE_TOOLS", str(tools))
+    monkeypatch.setattr(espeakng_loader, "get_data_path", lambda: str(src))
+
+    copies = []
+    real_copytree = shutil.copytree
+
+    def spy_copytree(*args, **kwargs):
+        if args[0] == src:
+            copies.append(args[0])
+        return real_copytree(*args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copytree", spy_copytree)
+
+    first = phonetics.ensure_espeak_data()
+    second = phonetics.ensure_espeak_data()
+    expected = tools / "espeak-ng-data"
+    assert first == second == str(expected)
+    assert expected.is_dir() and not expected.is_symlink()
+    assert (expected / "phontab").read_bytes() == b"phontab-v1"
+    assert (expected / "voices" / "en").read_text() == "name english\n"
+    assert len(copies) == 1
+
+
+def test_long_espeak_data_refreshed_on_change(monkeypatch, tmp_path):
+    import espeakng_loader
+
+    from narrate import phonetics
+
+    src = _fake_espeak_dir(tmp_path, 165)
+    tools = tmp_path / "t"
+    monkeypatch.setenv("NARRATE_TOOLS", str(tools))
+    monkeypatch.setattr(espeakng_loader, "get_data_path", lambda: str(src))
+
+    copied = Path(phonetics.ensure_espeak_data())
+    assert (copied / "phontab").read_bytes() == b"phontab-v1"
+
+    (src / "phontab").write_bytes(b"phontab-v2-updated")
+    copied_again = Path(phonetics.ensure_espeak_data())
+    assert copied_again == copied
+    assert (copied_again / "phontab").read_bytes() == b"phontab-v2-updated"
+
+
+def test_symlink_resolving_over_limit_copied(monkeypatch, tmp_path):
+    import espeakng_loader
+
+    from narrate import phonetics
+
+    real_src = _fake_espeak_dir(tmp_path, 175)
+    link_src = tmp_path / "short-link"
+    link_src.symlink_to(real_src)
+    assert len(str(link_src)) < phonetics.ESPEAK_DATA_LIMIT
+
+    tools = tmp_path / "t"
+    monkeypatch.setenv("NARRATE_TOOLS", str(tools))
+    monkeypatch.setattr(espeakng_loader, "get_data_path", lambda: str(link_src))
+
+    result = Path(phonetics.ensure_espeak_data())
+    assert result == tools / "espeak-ng-data"
+    assert result.is_dir() and not result.is_symlink()
+    assert (result / "phontab").read_bytes() == b"phontab-v1"
+
+
+def test_concurrent_ensure_espeak_data_copies_once(monkeypatch, tmp_path):
+    import shutil
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import espeakng_loader
+
+    from narrate import phonetics
+
+    src = _fake_espeak_dir(tmp_path, 170)
+    tools = tmp_path / "t"
+    monkeypatch.setenv("NARRATE_TOOLS", str(tools))
+    monkeypatch.setattr(espeakng_loader, "get_data_path", lambda: str(src))
+
+    copies = []
+    real_copytree = shutil.copytree
+
+    def spy_copytree(*args, **kwargs):
+        if args[0] == src:
+            copies.append(args[0])
+        return real_copytree(*args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copytree", spy_copytree)
+
+    workers = 8
+    barrier = threading.Barrier(workers)
+
+    def task():
+        barrier.wait()
+        return phonetics.ensure_espeak_data()
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(lambda _: task(), range(workers)))
+
+    assert set(results) == {str(tools / "espeak-ng-data")}
+    assert len(copies) == 1
+
+
+def test_deep_tools_dir_falls_back_to_short_dir(monkeypatch, tmp_path):
+    import shutil
+
+    import espeakng_loader
+
+    from narrate import phonetics
+
+    src = _fake_espeak_dir(tmp_path, 170)
+    deep_tools = tmp_path / ("d" * 150)
+    monkeypatch.setenv("NARRATE_TOOLS", str(deep_tools))
+    monkeypatch.setattr(espeakng_loader, "get_data_path", lambda: str(src))
+
+    result = Path(phonetics.ensure_espeak_data())
+    try:
+        assert len(str(result.resolve()).encode("utf-8")) < phonetics.ESPEAK_DATA_LIMIT
+        assert (result / "phontab").read_bytes() == b"phontab-v1"
+        assert not deep_tools.exists()
+    finally:
+        shutil.rmtree(result, ignore_errors=True)
+        result.with_name(f".{result.name}.source").unlink(missing_ok=True)
+        result.with_name(f".{result.name}.lock").unlink(missing_ok=True)
+
+
+def test_phonemize_passes_espeak_config(monkeypatch, tmp_path):
+    import espeakng_loader
+    import kokoro_onnx.tokenizer
+
+    from narrate import phonetics
+
+    src = _fake_espeak_dir(tmp_path, 170)
+    tools = tmp_path / "t"
+    monkeypatch.setenv("NARRATE_TOOLS", str(tools))
+    monkeypatch.setattr(espeakng_loader, "get_data_path", lambda: str(src))
+    monkeypatch.setattr(phonetics, "_tokenizer", None)
+
+    seen = []
+
+    class FakeTokenizer:
+        def __init__(self, espeak_config=None):
+            seen.append(espeak_config)
+
+        def phonemize(self, text, lang):
+            return f"{lang}:{text}"
+
+    monkeypatch.setattr(kokoro_onnx.tokenizer, "Tokenizer", FakeTokenizer)
+
+    assert phonetics.phonemize("hello", "en-us") == "en-us:hello"
+    assert len(seen) == 1 and seen[0].data_path == str(tools / "espeak-ng-data")
+
+
+def test_real_espeak_fails_raw_and_succeeds_via_narrate(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    import espeakng_loader
+
+    long_parent = tmp_path / ("x" * 155)
+    long_parent.mkdir()
+    long_data = long_parent / "espeak-ng-data"
+    shutil.copytree(espeakng_loader.get_data_path(), long_data)
+    assert len(str(long_data)) >= 165
+
+    raw_fail = subprocess.run(
+        [sys.executable, "-c",
+         f"from kokoro_onnx.config import EspeakConfig; from kokoro_onnx.tokenizer import Tokenizer; "
+         f"Tokenizer(EspeakConfig(data_path={str(long_data)!r})).phonemize('hello', 'en-us')"],
+        capture_output=True, text=True,
+    )
+    assert raw_fail.returncode != 0
+
+    tools = tmp_path / "t"
+    env = {**os.environ, "NARRATE_TOOLS": str(tools)}
+    fixed = subprocess.run(
+        [sys.executable, "-c",
+         f"import espeakng_loader; espeakng_loader.get_data_path = lambda: {str(long_data)!r}; "
+         f"from narrate.phonetics import phonemize; print(phonemize('hello', 'en-us'))"],
+        capture_output=True, text=True, env=env,
+    )
+    assert fixed.returncode == 0, fixed.stderr
+    assert fixed.stdout.strip() == "həlˈoʊ"
+    assert (tools / "espeak-ng-data" / "phontab").is_file()
