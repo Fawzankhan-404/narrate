@@ -70,6 +70,35 @@ def test_action_chooses_subtitles_and_a_transcript(tmp_path):
     assert "--subtitles" not in args and "--transcript" not in args  # the script decides
 
 
+def test_action_allows_local_network(tmp_path):
+    """allow-local-network forwards --allow-local-network to narrate build when true."""
+    a = action()
+    assert a["inputs"]["allow-local-network"]["default"] == "false"
+    build = next(step for step in a["runs"]["steps"] if step.get("id") == "build")
+    assert build["env"]["ALLOW_LOCAL_NETWORK"] == "${{ inputs.allow-local-network }}"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "docker").write_text('#!/bin/bash\necho "$@" > "$RECORD"\nbase="${OUTPUT%.*}"\n'
+                                    'touch "$OUTPUT" "$base.jpg"\n')
+    (bin_dir / "docker").chmod(0o755)
+
+    def run(allow_local_network):
+        outputs = tmp_path / "outputs"
+        outputs.write_text("")
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path), "GITHUB_WORKSPACE": str(tmp_path),
+               "GITHUB_OUTPUT": str(outputs), "RECORD": str(tmp_path / "args"), "IMAGE": "narrate:test",
+               "SOURCE": "s.md", "OUTPUT": str(tmp_path / "out/video.mp4"), "TTS": "silent",
+               "SUBTITLES": "", "TRANSCRIPT": "false", "ALLOW_LOCAL_NETWORK": allow_local_network}
+        subprocess.run(["bash", "-e", "-c", build["run"]], env=env, cwd=tmp_path, check=True)
+        return (tmp_path / "args").read_text().split()
+
+    args = run("true")
+    assert args[args.index("build"):] == ["build", "s.md", "-o", str(tmp_path / "out/video.mp4"), "--tts", "silent",
+                                          "--allow-local-network"]
+    for value in ("false", ""):
+        assert "--allow-local-network" not in run(value)
+
+
 def test_action_builds_in_the_published_image():
     a = action()
     assert a["inputs"]["image"]["default"] == ""  # its own release's, as below
