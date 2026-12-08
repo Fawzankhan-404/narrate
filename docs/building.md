@@ -591,7 +591,7 @@ renders, so for builds that change only when you say so, pin a
 | `elevenlabs-api-key` | none | an ElevenLabs key, from a secret |
 | `subtitles` | none | the subtitles for this build, as `--subtitles` (the script decides when empty) |
 | `transcript` | `false` | `true` also writes a transcript, as `--transcript` |
-| `allow-local-network` | `false` | `true` lets captured pages reach this machine and private networks, as `--allow-local-network` |
+| `allow-local-network` | `false` | `true` lets captured pages reach this machine and private networks, as `--allow-local-network`, and runs the container with `--network host` |
 | `image` | the release's | the narrate image to build with, such as `ghcr.io/bricef/narrate:latest` |
 
 Outputs: `video-file`, `poster-file`, `srt-file` and `vtt-file` when subtitles
@@ -607,6 +607,12 @@ are on, and `transcript-file` when a transcript is asked for.
   the next release.
 - **From your own composite action,** set `image`: GitHub can give a nested
   action its caller's ref, and so the wrong image.
+- **Local servers (`allow-local-network`):** passes `--allow-local-network`
+  and runs the container with `--network host`, so captured pages can reach
+  a server started earlier in the job (such as `http://localhost:3000`) on a
+  Linux runner. On Docker Desktop (macOS or Windows), `--network host` shares
+  the Docker VM's network rather than the host's loopback unless Docker
+  Desktop's host networking is enabled.
 - The voice model and synthesised speech are cached between runs, so
   unchanged paragraphs cost nothing.
 - Paths must be inside the repository checkout.
