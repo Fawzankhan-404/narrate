@@ -366,12 +366,16 @@ def test_check_kokoro_phonemizer_with_long_data_path(tmp_path):
     env = {**os.environ, "NARRATE_TOOLS": str(tools)}
     proc = subprocess.run(
         [sys.executable, "-c",
+         f"from pathlib import Path; "
          f"import espeakng_loader; espeakng_loader.get_data_path = lambda: {str(long_data)!r}; "
          f"from narrate.doctor import check_kokoro_phonemizer; "
-         f"c = check_kokoro_phonemizer(); assert c.ok and str({str(tools / 'espeak-ng-data')!r}) in c.detail, c"],
+         f"from narrate.phonetics import _espeak_data_dir; "
+         f"expected = str(_espeak_data_dir(Path({str(long_data)!r}))[0]); "
+         f"c = check_kokoro_phonemizer(); assert c.ok and expected in c.detail, c"],
         capture_output=True, text=True, env=env,
     )
     assert proc.returncode == 0, proc.stderr
+    assert len(list(tools.glob("espeak-*/phontab"))) == 1
 
 
 @pytest.mark.parametrize("exc, fix_fragment", [
@@ -427,3 +431,20 @@ def test_long_espeak_path_checks_tools_cache_writability(caches, monkeypatch, tm
     lock(root / "tools")
     check = doctor.check_cache()
     assert not check.ok and str(root / "tools") in check.detail
+
+
+@needs_permissions
+def test_a_tools_folder_filled_ahead_of_time_with_long_espeak_can_be_read_only(caches, monkeypatch, tmp_path):
+    import espeakng_loader
+
+    from narrate import phonetics
+
+    monkeypatch.delenv("NARRATE_MERMAID_JS", raising=False)
+    long_src = tmp_path / ("e" * 155) / "espeak-ng-data"
+    long_src.mkdir(parents=True)
+    (long_src / "phontab").write_bytes(b"phontab")
+    monkeypatch.setattr(espeakng_loader, "get_data_path", lambda: str(long_src))
+    fill_tools(*caches)
+    assert doctor.check_cache().ok
+    copied = phonetics.ensure_espeak_data()
+    assert copied == str(phonetics._espeak_data_dir(long_src)[0])

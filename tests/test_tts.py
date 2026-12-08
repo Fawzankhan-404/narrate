@@ -190,5 +190,8 @@ def test_kokoro_engine_passes_short_espeak_config(monkeypatch, tmp_path):
     tts.KokoroSynth()._engine()
     assert len(captured) == 1
     cfg = captured[0][1]["espeak_config"]
-    assert cfg.data_path == str(tools / "espeak-ng-data")
+    dest = Path(cfg.data_path)
+    assert dest.parent == tools and dest.name.startswith("espeak-")
+    assert cfg.data_path == str(phonetics._espeak_data_dir(long_data)[0])
+    assert (dest / "phontab").is_file()
     assert len(cfg.data_path.encode("utf-8")) < phonetics.ESPEAK_DATA_LIMIT
